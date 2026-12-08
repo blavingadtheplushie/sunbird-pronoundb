@@ -7,6 +7,13 @@ use std::{
 };
 
 use sunbird::plugin::{
+    discord::{
+        Endpoint,
+        Method,
+        Request as DiscordRequest,
+        Route,
+        observe,
+    },
     gateway::{
         Filter,
         Payload,
@@ -31,6 +38,10 @@ use sunbird::plugin::{
         write,
     },
     storage,
+    stores::{
+        Cell,
+        sql,
+    },
     ui::{
         Decorator,
         Piece,
@@ -39,6 +50,7 @@ use sunbird::plugin::{
     },
 };
 use sunbird_sdk::{
+    Api,
     Decoration,
     Event,
 };
@@ -47,8 +59,8 @@ use sunbird_sdk::{
 struct Options {
     #[setting(
         key = "messageHeaders",
-        title = "Show in message headers",
-        description = "Next to each author's name",
+        title = "Show next to timestamps",
+        description = "Grey pronouns after the time, like 9:46 PM · he/him",
         default = true
     )]
     message_headers: bool,
@@ -75,18 +87,22 @@ struct Options {
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
-    Author,
+    Header,
     Member,
     Fetch,
     Learn,
+    Profile,
 }
 
 const API: &str = "https://pronoundb.org/api/v2/lookup?platform=discord&ids=";
-const USER_AGENT: &str = "sunbird-pronoundb/0.1.0 (https://github.com/blavingadtheplushie)";
+const USER_AGENT: &str = "sunbird-pronoundb/0.2.0 (https://github.com/blavingadtheplushie)";
 const CACHE_KEY: &str = "pronoundb";
+const PROFILE_KEY: &str = "pronoundb-profile";
 const RETRY_DELAY: u64 = 5 * 60 * 1000;
 const MAX_BATCH: usize = 50;
 const MAX_CACHE: usize = 10_000;
+/// Grey, like the timestamp it follows.
+const GREY: u32 = 0xFF949BA3;
 
 /// The `en` locale sets, as PronounDB names them.
 fn label(set: &str) -> Option<&'static str> {
@@ -111,26 +127,42 @@ fn display(sets: &[String]) -> String {
         .join("/")
 }
 
+/// Discord profile pronouns, cleaned up: trimmed, and skipped when empty.
+fn clean(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 40 {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 #[derive(Default)]
 struct State {
-    /// Known pronouns, `None` after a miss or while a lookup is in flight.
+    /// Known PronounDB sets, `None` after a miss or while a lookup is in flight.
     users: HashMap<u64, Option<Vec<String>>>,
+    /// Pronouns from Discord profiles, learned from responses the client fetches.
+    profiles: HashMap<u64, String>,
+    /// Message id to its author's user id.
+    authors: HashMap<u64, u64>,
+    /// Messages whose cache row was read already.
+    read: HashSet<u64>,
     /// User ids whose lookup failed, and when to try them again.
     failed: HashMap<u64, u64>,
     /// Ids asked for by a decoration and not answered yet.
     pending: HashSet<u64>,
     bots: HashSet<u64>,
     self_id: Option<u64>,
-    author: Option<Decorator>,
+    header: Option<Decorator>,
     member: Option<Decorator>,
-    subscription: Option<Subscription>,
+    subscriptions: Vec<Subscription>,
+    interceptor: Option<sunbird::plugin::discord::Interceptor>,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// The sets saved in the cache, as a JSON object of id to array of set names.
+/// The PronounDB sets saved in the cache, as a JSON object of id to array of set names.
 fn cache_json(state: &State) -> String {
     let items = state
         .users
@@ -147,6 +179,16 @@ fn cache_json(state: &State) -> String {
                 .join(",");
             Some(format!("\"{id}\":[{names}]"))
         })
+        .collect::<Vec<_>>();
+    format!("{{{}}}", items.join(","))
+}
+
+/// The Discord profile pronouns saved in the cache, as a JSON object of id to text.
+fn profile_json(state: &State) -> String {
+    let items = state
+        .profiles
+        .iter()
+        .map(|(id, text)| format!("\"{id}\":{}", text.to_json()))
         .collect::<Vec<_>>();
     format!("{{{}}}", items.join(","))
 }
@@ -177,15 +219,38 @@ fn read_cache() {
             }
         }
     });
+    let Some(json) = storage::get(PROFILE_KEY) else {
+        return;
+    };
+    let Some(data) = Value::parse(&json) else {
+        return;
+    };
+    if data.kind() != Kind::Object {
+        return;
+    }
+    STATE.with_borrow_mut(|state| {
+        for (id, text) in data.entries() {
+            let Ok(id) = id.parse::<u64>() else {
+                continue;
+            };
+            if let Some(text) = text.text().and_then(|text| clean(&text))
+                && state.profiles.len() < MAX_CACHE
+            {
+                state.profiles.insert(id, text);
+            }
+        }
+    });
 }
 
 fn write_cache() {
     STATE.with_borrow(|state| {
         let _ = storage::set(CACHE_KEY, &cache_json(state));
+        let _ = storage::set(PROFILE_KEY, &profile_json(state));
     });
 }
 
-fn shown(user_id: u64) -> Option<Vec<String>> {
+/// The pronouns to draw for `user_id`, PronounDB first, then the Discord profile.
+fn shown(user_id: u64) -> Option<String> {
     let options = Options::load();
     STATE.with_borrow(|state| {
         if (state.bots.contains(&user_id) && options.ignore_bots)
@@ -193,7 +258,14 @@ fn shown(user_id: u64) -> Option<Vec<String>> {
         {
             return None;
         }
-        state.users.get(&user_id).cloned().flatten()
+        state
+            .users
+            .get(&user_id)
+            .cloned()
+            .flatten()
+            .filter(|sets| !sets.is_empty())
+            .map(|sets| display(&sets))
+            .or_else(|| state.profiles.get(&user_id).cloned())
     })
 }
 
@@ -204,6 +276,7 @@ fn queue(ids: &[u64]) {
     STATE.with_borrow_mut(|state| {
         for id in ids {
             if state.users.contains_key(id)
+                || state.profiles.contains_key(id)
                 || state.pending.contains(id)
                 || state
                     .failed
@@ -293,7 +366,7 @@ async fn lookup(ids: &[u64]) {
     });
     if !learned.is_empty() {
         write_cache();
-        invalidate(&learned);
+        invalidate_users(&learned);
     }
 }
 
@@ -310,16 +383,25 @@ fn miss(ids: &[u64]) {
             .collect()
     });
     if !retry.is_empty() {
-        invalidate(&retry);
+        invalidate_users(&retry);
     }
 }
 
-fn invalidate(ids: &[u64]) {
+/// Asks again for every message of the given users, and their member rows.
+fn invalidate_users(ids: &[u64]) {
     STATE.with_borrow(|state| {
-        for id in ids {
-            if let Some(decorator) = state.author.as_ref() {
-                decorator.invalidate(Some(*id));
+        let messages: Vec<u64> = state
+            .authors
+            .iter()
+            .filter(|(_, author)| ids.contains(author))
+            .map(|(message, _)| *message)
+            .collect();
+        for message in messages {
+            if let Some(decorator) = state.header.as_ref() {
+                decorator.invalidate(Some(message));
             }
+        }
+        for id in ids {
             if let Some(decorator) = state.member.as_ref() {
                 decorator.invalidate(Some(*id));
             }
@@ -327,33 +409,103 @@ fn invalidate(ids: &[u64]) {
     });
 }
 
-fn render(user_id: u64) -> Option<Rendered> {
-    if let Some(sets) = shown(user_id) {
-        if sets.is_empty() {
-            return None;
+/// Asks again for every message of `user`.
+fn invalidate_user(user: u64) {
+    invalidate_users(&[user]);
+}
+
+/// The author of message `id`, from the gateway or the client's cache.
+async fn author_of(id: u64) -> Option<u64> {
+    if !STATE.with_borrow(|state| state.authors.contains_key(&id)) {
+        let query = "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1";
+        let rows = sql(query.to_owned(), vec![format!("%:{id:020}")])
+            .await
+            .ok()?;
+        let text = match rows
+            .rows
+            .into_iter()
+            .next()?
+            .into_iter()
+            .next()?
+        {
+            Cell::Text(text) => text,
+            Cell::Blob(bytes) => String::from_utf8(bytes).ok()?,
+            _ => return None,
+        };
+        let author = Value::parse(&text)
+            .and_then(|message| {
+                message
+                    .get("author")
+                    .and_then(|author| author.get("id"))
+                    .and_then(|id| id.text())
+                    .and_then(|text| text.parse::<u64>().ok())
+            });
+        if let Some(author) = author {
+            STATE.with_borrow_mut(|state| {
+                state.authors.insert(id, author);
+            });
         }
-        return Some(Rendered {
+    }
+    STATE.with_borrow(|state| state.authors.get(&id).copied())
+}
+
+/// The pronouns drawn next to a timestamp, in grey.
+fn render_header(message_id: u64) -> Option<Rendered> {
+    let author = STATE.with_borrow(|state| state.authors.get(&message_id).copied());
+    let author = match author {
+        Some(author) => Some(author),
+        None => {
+            // The cache read is async; ask again once it answers.
+            let queued = STATE.with_borrow_mut(|state| state.read.insert(message_id));
+            if queued {
+                defer(Hook::Learn.into(), message_id);
+            }
+            None
+        },
+    }?;
+    match shown(author) {
+        Some(pronouns) => Some(Rendered {
             pieces: vec![Piece {
-                text: display(&sets),
+                text: format!("· {pronouns}"),
+                color: Some(GREY),
+                icons: vec![],
+            }],
+            tint: None,
+        }),
+        None => {
+            queue(&[author]);
+            None
+        },
+    }
+}
+
+/// The pronouns drawn next to a name in the member and DM lists.
+fn render_member(user_id: u64) -> Option<Rendered> {
+    match shown(user_id) {
+        Some(pronouns) => Some(Rendered {
+            pieces: vec![Piece {
+                text: pronouns,
                 color: None,
                 icons: vec![],
             }],
             tint: None,
-        });
+        }),
+        None => {
+            queue(&[user_id]);
+            None
+        },
     }
-    queue(&[user_id]);
-    None
 }
 
 fn sync() {
     let options = Options::load();
     STATE.with_borrow_mut(|state| {
-        if options.message_headers && state.author.is_none() {
-            state.author =
-                decorate(Hook::Author.into(), Decoration::AuthorName.name(), 0).ok();
+        if options.message_headers && state.header.is_none() {
+            state.header =
+                decorate(Hook::Header.into(), Decoration::MessageHeader.name(), 0).ok();
         }
         if !options.message_headers {
-            state.author = None;
+            state.header = None;
         }
         if options.member_list && state.member.is_none() {
             state.member =
@@ -370,28 +522,38 @@ struct PronounDb;
 #[sunbird_sdk::plugin(
     tags: Hook,
     settings: Options,
-    grants: [gateway, http],
-    description: "Shows people's pronouns from pronoundb.org next to names",
-    version: "0.1.0",
+    grants: [gateway, http, discord_read],
+    description: "Shows people's pronouns from pronoundb.org next to timestamps",
+    version: "0.2.0",
     author: "blavingad",
-    warning: "Fetches pronouns from pronoundb.org for users you see",
+    warning: "Fetches pronouns from pronoundb.org for users you see"
 )]
 impl Plugin for PronounDb {
     async fn init() -> Result<(), String> {
         read_cache();
         sync();
-        let subscription = subscribe(
-            Hook::Learn.into(),
-            Event::MessageCreate.name(),
-            Filter {
-                channel: None,
-                guild: None,
-                author: None,
+        let all = Filter {
+            channel: None,
+            guild: None,
+            author: None,
+        };
+        let subscriptions = vec![
+            subscribe(Hook::Learn.into(), Event::MessageCreate.name(), all)
+                .map_err(|err| err.name().to_owned())?,
+            subscribe(Hook::Learn.into(), Event::MessageUpdate.name(), all)
+                .map_err(|err| err.name().to_owned())?,
+        ];
+        // Profile responses the client fetches anyway, to learn Discord pronouns.
+        let interceptor = observe(
+            Hook::Profile.into(),
+            &Route {
+                method: Some(Method::Get),
+                endpoint: Endpoint::Named(Api::Profile.name().to_owned()),
             },
-        )
-        .map_err(|err| err.name().to_owned())?;
+        );
         STATE.with_borrow_mut(|state| {
-            state.subscription = Some(subscription);
+            state.subscriptions = subscriptions;
+            state.interceptor = Some(interceptor);
             state.self_id = sunbird::plugin::host::current_user();
         });
         Ok(())
@@ -401,44 +563,121 @@ impl Plugin for PronounDb {
         let Some(message) = payload.message() else {
             return;
         };
+        let Some(id) = message.id() else {
+            return;
+        };
         let Some(author) = message.author() else {
             return;
         };
-        let Some(id) = author.id() else {
+        let Some(user) = author.id() else {
             return;
         };
         if author.bot() {
             STATE.with_borrow_mut(|state| {
-                state.bots.insert(id);
+                state.bots.insert(user);
             });
             return;
         }
-        if shown(id).is_none() {
-            queue(&[id]);
+        STATE.with_borrow_mut(|state| {
+            state.authors.insert(id, user);
+        });
+        if shown(user).is_none() {
+            queue(&[user]);
+        }
+    }
+
+    async fn discord_response(
+        _tag: Hook,
+        request: DiscordRequest,
+        status: u16,
+        body: &sunbird::plugin::entities::Body,
+    ) {
+        if !(200..300).contains(&status) {
+            return;
+        }
+        // `/users/{user}/profile`, with `@me` as the signed-in user's id.
+        let Some(rest) = request.path.strip_prefix("/users/") else {
+            return;
+        };
+        let Some((id, tail)) = rest.split_once('/') else {
+            return;
+        };
+        if !tail.starts_with("profile") {
+            return;
+        }
+        let id = if id == "@me" {
+            match STATE.with_borrow(|state| state.self_id) {
+                Some(id) => id,
+                None => return,
+            }
+        } else if id.chars().all(|ch| ch.is_ascii_digit()) {
+            match id.parse::<u64>() {
+                Ok(id) => id,
+                Err(_) => return,
+            }
+        } else {
+            return;
+        };
+        let Some(text) = body.text() else {
+            return;
+        };
+        let Some(data) = Value::parse(&text) else {
+            return;
+        };
+        let pronouns = data
+            .get("user_profile")
+            .and_then(|profile| profile.get("pronouns"))
+            .and_then(|value| value.text());
+        let learned = STATE.with_borrow_mut(|state| {
+            match pronouns.and_then(|text| clean(&text)) {
+                Some(pronouns) => state.profiles.insert(id, pronouns).is_none(),
+                None => state.profiles.remove(&id).is_some(),
+            }
+        });
+        if learned {
+            write_cache();
+            invalidate_user(id);
         }
     }
 
     fn render(tag: Hook, id: u64) -> Option<Rendered> {
         match tag {
-            Hook::Author | Hook::Member => render(id),
+            Hook::Header => render_header(id),
+            Hook::Member => render_member(id),
             _ => None,
         }
     }
 
-    async fn deferred(tag: Hook, _id: u64) {
-        if tag != Hook::Fetch {
-            return;
+    async fn deferred(tag: Hook, id: u64) {
+        match tag {
+            Hook::Fetch => {
+                let batch: Vec<u64> = STATE.with_borrow_mut(|state| {
+                    let mut batch: Vec<u64> = state.pending.iter().copied().collect();
+                    batch.sort_unstable();
+                    batch.truncate(MAX_BATCH);
+                    batch
+                });
+                if batch.is_empty() {
+                    return;
+                }
+                lookup(&batch).await;
+            },
+            Hook::Learn => {
+                if let Some(author) = author_of(id).await
+                    && shown(author).is_none()
+                {
+                    queue(&[author]);
+                }
+                STATE.with_borrow(|state| {
+                    if state.authors.contains_key(&id) {
+                        if let Some(decorator) = state.header.as_ref() {
+                            decorator.invalidate(Some(id));
+                        }
+                    }
+                });
+            },
+            _ => {},
         }
-        let batch: Vec<u64> = STATE.with_borrow_mut(|state| {
-            let mut batch: Vec<u64> = state.pending.iter().copied().collect();
-            batch.sort_unstable();
-            batch.truncate(MAX_BATCH);
-            batch
-        });
-        if batch.is_empty() {
-            return;
-        }
-        lookup(&batch).await;
     }
 
     async fn setting_changed(_key: OptionsKey, _options: Options) {
